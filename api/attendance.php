@@ -13,6 +13,26 @@ try {
         json_response($result->fetch_all(MYSQLI_ASSOC));
     }
 
+    if ($_SERVER['REQUEST_METHOD'] === 'DELETE') {
+        $memberId = trim((string) ($_GET['memberId'] ?? ''));
+        $date = trim((string) ($_GET['date'] ?? ''));
+        if ($memberId === '' || $date === '') {
+            json_response(['error' => 'Member and date are required.'], 400);
+        }
+
+        $statement = $connection->prepare(
+            'DELETE FROM attendance WHERE member_id = ? AND attendance_date = ?'
+        );
+        $statement->bind_param('ss', $memberId, $date);
+        $statement->execute();
+
+        if ($statement->affected_rows === 0) {
+            json_response(['error' => 'The check-in could not be found.'], 404);
+        }
+
+        json_response(['deleted' => true]);
+    }
+
     require_method('POST');
     $body = request_body();
     $memberId = (string) ($body['memberId'] ?? '');
