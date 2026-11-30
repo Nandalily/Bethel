@@ -31,3 +31,12 @@
 @media (max-width:900px) { .report-filter-grid { grid-template-columns:repeat(2,1fr); } }
 @media (max-width:650px) { .report-filter-grid { grid-template-columns:1fr; } .report-filter-actions { flex-wrap:wrap; } }
 .login-timeout-message { color:var(--amber); background:var(--amber-soft); border:1px solid #f0d5ad; border-radius:6px; padding:11px 12px; margin:0 0 18px; font-size:12px; line-height:1.5; }
+.family-form { display:flex; align-items:flex-end; gap:12px; margin-bottom:18px; }
+.family-form label { display:grid; gap:7px; color:#587068; font-size:11px; font-weight:700; width:min(390px,100%); }
+.delete-button { color:#9a4d3f; background:#fff0ed; }
+.delete-button:hover { background:#f9ded8; }
+@media (max-width:650px) {
+  .family-form { align-items:stretch; flex-direction:column; }
+  .family-form label { width:100%; }
+  .nav-item { padding:6px 4px; font-size:8px; }
+}

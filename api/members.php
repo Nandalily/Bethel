@@ -28,7 +28,24 @@ try {
         json_response($result->fetch_all(MYSQLI_ASSOC));
     }
 
-    require_method('POST');
+    if ($_SERVER['REQUEST_METHOD'] === 'DELETE') {
+        $id = trim((string) ($_GET['id'] ?? ''));
+        if ($id === '') {
+            json_response(['error' => 'Member ID is required.'], 400);
+        }
+
+        $statement = $connection->prepare('DELETE FROM members WHERE id = ?');
+        $statement->bind_param('s', $id);
+        $statement->execute();
+
+        if ($statement->affected_rows === 0) {
+            json_response(['error' => 'The selected person could not be found.'], 404);
+        }
+
+        json_response(['deleted' => true]);
+    }
+
+    require_method($_SERVER['REQUEST_METHOD'] === 'PUT' ? 'PUT' : 'POST');
 
     $body = request_body();
 
@@ -76,28 +93,61 @@ try {
     $familyId = (int) $familyRecord['id'];
     $category = $family === 'Visitor' ? 'Visitor' : 'Member';
 
-    $statement = $connection->prepare(
-        'INSERT INTO members
-            (id, name, category, gender, family_id, marital_status,
-             married_group, class_name, phone, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    );
+    if ($_SERVER['REQUEST_METHOD'] === 'PUT') {
+        $statement = $connection->prepare(
+            'UPDATE members
+             SET name = ?, category = ?, gender = ?, family_id = ?,
+                 marital_status = ?, married_group = ?, class_name = ?,
+                 phone = ?, created_at = ?
+             WHERE id = ?'
+        );
+        $values = [
+            $name,
+            $category,
+            $gender,
+            $familyId,
+            $maritalStatus,
+            $marriedGroup,
+            $className,
+            $phone,
+            $createdAt,
+            $id
+        ];
+        bind_values($statement, 'sssissssss', $values);
+        $statement->execute();
 
-    $values = [
-        $id,
-        $name,
-        $category,
-        $gender,
-        $familyId,
-        $maritalStatus,
-        $marriedGroup,
-        $className,
-        $phone,
-        $createdAt
-    ];
+        if ($statement->affected_rows === 0) {
+            $exists = $connection->prepare('SELECT 1 FROM members WHERE id = ?');
+            $exists->bind_param('s', $id);
+            $exists->execute();
+            if (!$exists->get_result()->fetch_row()) {
+                json_response(['error' => 'The selected person could not be found.'], 404);
+            }
+        }
+    } else {
+        $statement = $connection->prepare(
+            'INSERT INTO members
+                (id, name, category, gender, family_id, marital_status,
+                 married_group, class_name, phone, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        );
 
-    bind_values($statement, 'ssssisssss', $values);
-    $statement->execute();
+        $values = [
+            $id,
+            $name,
+            $category,
+            $gender,
+            $familyId,
+            $maritalStatus,
+            $marriedGroup,
+            $className,
+            $phone,
+            $createdAt
+        ];
+
+        bind_values($statement, 'ssssisssss', $values);
+        $statement->execute();
+    }
 
     json_response([
         'id' => $id,
@@ -110,7 +160,7 @@ try {
         'className' => $className,
         'phone' => $phone,
         'createdAt' => $createdAt
-    ], 201);
+    ], $_SERVER['REQUEST_METHOD'] === 'PUT' ? 200 : 201);
 
 } catch (Throwable $error) {
     handle_server_error($error);

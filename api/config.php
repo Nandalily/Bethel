@@ -1,12 +1,62 @@
 <?php
 declare(strict_types=1);
 
-require_once __DIR__ . '/config.local.php';
+$localConfig = __DIR__ . '/config.local.php';
+if (is_file($localConfig)) {
+    require_once $localConfig;
+} else {
+    $environmentFile = dirname(__DIR__) . '/.env';
+    if (is_file($environmentFile)) {
+        foreach (file($environmentFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) as $line) {
+            $line = trim($line);
+            if ($line === '' || str_starts_with($line, '#') || !str_contains($line, '=')) {
+                continue;
+            }
+
+            [$name, $value] = explode('=', $line, 2);
+            $name = trim($name);
+            $value = trim($value);
+            if (
+                strlen($value) >= 2 &&
+                (($value[0] === '"' && $value[-1] === '"') ||
+                    ($value[0] === "'" && $value[-1] === "'"))
+            ) {
+                $value = substr($value, 1, -1);
+            }
+
+            if ($name !== '' && getenv($name) === false) {
+                putenv("$name=$value");
+            }
+        }
+    }
+}
+
+final class DatabaseConfigurationException extends RuntimeException
+{
+}
 
 function db(): mysqli
 {
+    $host = defined('DB_HOST') ? DB_HOST : getenv('MYSQL_HOST');
+    $user = defined('DB_USER') ? DB_USER : getenv('MYSQL_USER');
+    $password = defined('DB_PASSWORD') ? DB_PASSWORD : (getenv('MYSQL_PASSWORD') ?: '');
+    $database = defined('DB_NAME') ? DB_NAME : getenv('MYSQL_DATABASE');
+    $port = defined('DB_PORT') ? (int) DB_PORT : (int) (getenv('MYSQL_PORT') ?: 3306);
+
+    if (!$host || !$user || !$database) {
+        throw new DatabaseConfigurationException(
+            'MySQL settings are missing. Configure .env or api/config.local.php.'
+        );
+    }
+
+    if (!extension_loaded('mysqli')) {
+        throw new DatabaseConfigurationException(
+            'The PHP MySQLi extension is not enabled. Install or enable php-mysql, then restart the API server.'
+        );
+    }
+
     mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
-    $connection = new mysqli(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME);
+    $connection = new mysqli($host, $user, $password, $database, $port);
     $connection->set_charset('utf8mb4');
     return $connection;
 }
@@ -74,6 +124,10 @@ function bind_values(mysqli_stmt $statement, string $types, array $values): void
 
 function handle_server_error(Throwable $error): never
 {
+    if ($error instanceof DatabaseConfigurationException) {
+        json_response(['error' => $error->getMessage()], 503);
+    }
+
     error_log($error->getMessage());
     json_response(['error' => 'The server could not complete the request.'], 500);
 }

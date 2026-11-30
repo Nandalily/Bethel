@@ -8,24 +8,27 @@ const FAMILY_NAMES = ['Shepherds', 'Apostles', 'Prophets', 'Kings', 'Disciples',
 let inactivityTimer;
 let lastActivityWrite = 0;
 
-
+const localRecords = loadLocal();
 
 const state = {
   view: 'overview',
   query: '',
-  members: loadLocal().members,
-  attendance: loadLocal().attendance,
+  members: localRecords.members,
+  attendance: localRecords.attendance,
+  families: [...FAMILY_NAMES],
   today: new Date().toISOString().slice(0, 10),
   loading: false,
   reportFilters: {
-  from: '',
-  to: '',
-  gender: '',
-  family: '',
-  detail: '',
-  name: ''
-},
- recordFilters: {
+    from: '',
+    to: '',
+    sabbathDate: new Date().toISOString().slice(0, 10),
+    mode: 'attendance',
+    gender: '',
+    family: '',
+    detail: '',
+    name: ''
+  },
+  recordFilters: {
     name: '',
     gender: '',
     family: '',
@@ -39,7 +42,10 @@ const state = {
 function loadLocal() {
   try {
     const stored = JSON.parse(localStorage.getItem(STORAGE_KEY));
-    return stored || { members: [], attendance: [] };
+    return {
+      members: Array.isArray(stored?.members) ? stored.members : [],
+      attendance: Array.isArray(stored?.attendance) ? stored.attendance : []
+    };
   } catch {
     return { members: [], attendance: [] };
   }
@@ -111,9 +117,11 @@ function esc(value = '') {
 async function apiRequest(path, options = {}) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15000);
+  const [route, query] = path.split('?', 2);
+  const url = `/api${route}.php${query ? `?${query}` : ''}`;
 
   try {
-    const response = await fetch(`/api${path}.php`, {
+    const response = await fetch(url, {
       ...options,
       headers: {
         'Content-Type': 'application/json',
@@ -123,15 +131,37 @@ async function apiRequest(path, options = {}) {
       signal: controller.signal
     });
 
-    const body = await response.json().catch(() => null);
+    const contentType = response.headers.get('content-type') || '';
+    if (response.status !== 204 && !contentType.includes('application/json')) {
+      throw new Error(
+        'The API returned a non-JSON response. Restart Vite to load its API proxy and run `npm run server`.'
+      );
+    }
+
+    let body;
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
 
     if (!response.ok) {
+      if (body === null) {
+        throw new Error(
+          `The API returned an invalid response (HTTP ${response.status}). Check that the PHP API server is running.`
+        );
+      }
       throw new Error(
         body?.error || `Request failed with status ${response.status}.`
       );
     }
 
-    return response.status === 204 ? null : body;
+    if (response.status === 204) return null;
+    if (body === null) {
+      throw new Error('The API returned an empty or invalid response. Check that the PHP API server is running.');
+    }
+
+    return body;
   } catch (error) {
     if (error.name === 'AbortError') {
       throw new Error('The server took too long to respond. Please try again.');
@@ -203,7 +233,7 @@ function reportRows() {
     ])
   );
 
-  return state.attendance
+  const attendanceRows = state.attendance
     .map((entry) => {
       const memberId = String(
         entry.memberId ?? entry.member_id ?? ''
@@ -220,13 +250,30 @@ function reportRows() {
         entry: { ...entry, memberId, date, checkedInAt },
         member: membersById.get(memberId)
       };
-    })
+    });
+
+  const rows = filters.mode === 'absentees'
+    ? [...membersById.values()]
+        .filter((member) => !attendanceRows.some(({ entry }) =>
+      entry.memberId === member.id &&
+      entry.date === filters.sabbathDate &&
+      String(entry.status || 'Present').toLowerCase() === 'present'
+        ))
+        .map((member) => ({
+          entry: { memberId: member.id, date: filters.sabbathDate, status: 'Absent', checkedInAt: '' },
+          member
+        }))
+    : attendanceRows;
+
+  return rows
     .filter(({ entry, member }) => {
       if (!member || !entry.date) return false;
 
       // Date range
-      if (filters.from && entry.date < filters.from) return false;
-      if (filters.to && entry.date > filters.to) return false;
+      if (filters.mode !== 'absentees') {
+        if (filters.from && entry.date < filters.from) return false;
+        if (filters.to && entry.date > filters.to) return false;
+      }
 
       // Gender
       if (
@@ -272,14 +319,19 @@ function reportRows() {
 }
 
 
-async function createMember(member) {
-  return apiRequest('/members', { method: 'POST', body: JSON.stringify({ ...member, id: `M-${String(state.members.length + 1).padStart(3, '0')}` }) });
-}
-
 async function hydrateFromDatabase() {
-  const [members, attendance] = await Promise.all([apiRequest('/members'), apiRequest('/attendance')]);
+  const [members, attendance, families] = await Promise.all([
+    apiRequest('/members'),
+    apiRequest('/attendance'),
+    apiRequest('/families')
+  ]);
+  if (!Array.isArray(members) || !Array.isArray(attendance) || !Array.isArray(families)) {
+    throw new Error('The API returned invalid member, attendance, or family data. Check the PHP API server.');
+  }
+
   state.members = members;
   state.attendance = attendance;
+  state.families = families;
   saveLocal();
 }
 
@@ -300,6 +352,7 @@ function shell(content) {
           ${navItem('attendance', 'Attendance', '▤')}
           ${navItem('reports', 'Reports', '▥')}
           ${navItem('records', 'Records', '▤')}
+          ${navItem('settings', 'Settings', '⚙')}
         </nav>
         <div class="sidebar-bottom"><div class="location"><span class="status-dot"></span><div><strong>Live workspace</strong><small>Connected to MySQL</small></div></div><button class="logout-button" type="button" data-action="logout">Log out</button></div>
       </aside>
@@ -317,11 +370,11 @@ function overview() {
   const s = stats();
   const familyCounts = state.members.reduce((counts, member) => {
     const family = member.family;
-    if (!FAMILY_NAMES.includes(family)) return counts;
+    if (!state.families.includes(family)) return counts;
     counts[family] = (counts[family] || 0) + 1;
     return counts;
-  }, Object.fromEntries(FAMILY_NAMES.map((family) => [family, 0])));
-  const families = FAMILY_NAMES.map((family) => [family, familyCounts[family]]);
+  }, Object.fromEntries(state.families.map((family) => [family, 0])));
+  const families = state.families.map((family) => [family, familyCounts[family] || 0]);
   return shell(`<section class="page-heading"><div>
    
     <h1>Welcome Back.</h1>
@@ -337,7 +390,7 @@ function emptyState(text) { return `<div class="empty-state"><span>◎</span><p>
 
 function checkIn() {
   const visible = filteredMembers();
-  return shell(`<section class="page-heading compact"><div><p class="eyebrow">${todayLabel()}</p><h1>Check-Me-in</h1></div><button class="secondary-button" data-view="members">+ New person</button></section><section class="panel checkin-panel"><div class="checkin-toolbar"><label class="search-box"><span>⌕</span><input data-search placeholder="Search name, ID, family, or phone" value="${esc(state.query)}" autofocus /></label><span class="results-count">${visible.length} people</span></div><div class="checkin-list">${visible.map((member) => `<div class="checkin-row"><div class="member-row">${memberRow(member)}</div>${isCheckedIn(member.id) ? `<small class="arrival-time">Arrived ${esc(arrivalTime(member.id))}</small>` : ''}<button class="check-button ${isCheckedIn(member.id) ? 'checked' : ''}" data-checkin="${member.id}">${isCheckedIn(member.id) ? ' Present' : 'CHECK ME IN'}</button></div>`).join('') || emptyState('No matching person. Add them as a new member or visitor.')}</div></section>`);
+  return shell(`<section class="page-heading compact"><div><p class="eyebrow">${todayLabel()}</p><h1>Check-Me-in</h1></div><button class="secondary-button" data-view="members">+ New person</button></section><section class="panel checkin-panel"><div class="checkin-toolbar"><label class="search-box"><span>⌕</span><input data-search placeholder="Search name, ID, family, or phone" value="${esc(state.query)}" autofocus /></label><span class="results-count">${visible.length} people</span></div><div class="checkin-list">${visible.map((member) => `<div class="checkin-row"><div class="member-row">${memberRow(member)}</div>${isCheckedIn(member.id) ? `<small class="arrival-time">Arrived ${esc(arrivalTime(member.id))}</small>` : ''}<button class="check-button ${isCheckedIn(member.id) ? 'checked' : ''}" data-checkin="${esc(member.id)}">${isCheckedIn(member.id) ? 'Undo check-in' : 'CHECK ME IN'}</button></div>`).join('') || emptyState('No matching person. Add them as a new member or visitor.')}</div></section>`);
 }
 
 function members() {
@@ -367,7 +420,7 @@ const uniqueMales = [...uniquePeople.values()]
   .filter((member) => member.gender === 'Male').length;
 
   
-  const familyOptions = FAMILY_NAMES.map((family) => `
+  const familyOptions = state.families.map((family) => `
   <option value="${esc(family)}"
     ${filters.family === family ? 'selected' : ''}>
     ${esc(family)}
@@ -375,7 +428,7 @@ const uniqueMales = [...uniquePeople.values()]
 `).join('');
 
   const details = ['Children', 'Ambassadors', 'Young adults', 'Married', 'Not Married'];
-  return shell(`<section class="page-heading compact"><div><p class="eyebrow"></p><h1>Church reports</h1><p class="subheading"></p></div></section><section class="report-grid"><div class="report-feature"><p class="eyebrow">Filtered attendance</p><strong>${rows.length}</strong><small></small></div><div class="report-card"><strong>${new Set(rows.map(({ member }) => member.id)).size}</strong><span>People checked in</span><small></small></div><div class="report-card"><strong>${uniqueFemales}</strong><span>Female attendees</span><small></small></div><div class="report-card"><strong>${uniqueMales}</strong><span>Male check-ins</span><small></small></div></section><section class="panel report-filters"><div class="panel-heading"><div><p class="eyebrow">Attendance report</p><h2>Choose filters</h2></div></div><form class="report-filter-grid" data-action="report-filter"><label>From date<input type="date" name="from" value="${esc(filters.from)}" /></label><label>To date<input type="date" name="to" value="${esc(filters.to)}" /></label><label>Person name<input name="name" value="${esc(filters.name)}" placeholder="Search by name or ID" /></label><label>Gender<select name="gender"><option value="">All genders</option><option ${filters.gender === 'Male' ? 'selected' : ''}>Male</option><option ${filters.gender === 'Female' ? 'selected' : ''}>Female</option></select></label><label>Family<select name="family"><option value="">All families</option>${familyOptions}</select></label><label>Life stage / detail<select name="detail"><option value="">All details</option>${details.map((detail) => `<option ${filters.detail === detail ? 'selected' : ''}>${detail}</option>`).join('')}</select></label>
+  return shell(`<section class="page-heading compact"><div><p class="eyebrow"></p><h1>Church reports</h1><p class="subheading"></p></div></section><section class="report-grid"><div class="report-feature"><p class="eyebrow">${filters.mode === 'absentees' ? 'People absent' : 'Filtered attendance'}</p><strong>${rows.length}</strong><small></small></div><div class="report-card"><strong>${new Set(rows.map(({ member }) => member.id)).size}</strong><span>People reported</span><small></small></div><div class="report-card"><strong>${uniqueFemales}</strong><span>Female ${filters.mode === 'absentees' ? 'absentees' : 'attendees'}</span><small></small></div><div class="report-card"><strong>${uniqueMales}</strong><span>Male ${filters.mode === 'absentees' ? 'absentees' : 'attendees'}</span><small></small></div></section><section class="panel report-filters"><div class="panel-heading"><div><p class="eyebrow">Attendance report</p><h2>Choose filters</h2></div></div><form class="report-filter-grid" data-action="report-filter"><label>Report type<select name="mode"><option value="attendance" ${filters.mode !== 'absentees' ? 'selected' : ''}>Attendance</option><option value="absentees" ${filters.mode === 'absentees' ? 'selected' : ''}>Absentees on a Sabbath</option></select></label><label>Sabbath date<input type="date" name="sabbathDate" value="${esc(filters.sabbathDate)}" /></label><label>From date<input type="date" name="from" value="${esc(filters.from)}" /></label><label>To date<input type="date" name="to" value="${esc(filters.to)}" /></label><label>Person name<input name="name" value="${esc(filters.name)}" placeholder="Search by name or ID" /></label><label>Gender<select name="gender"><option value="">All genders</option><option ${filters.gender === 'Male' ? 'selected' : ''}>Male</option><option ${filters.gender === 'Female' ? 'selected' : ''}>Female</option></select></label><label>Family<select name="family"><option value="">All families</option>${familyOptions}</select></label><label>Life stage / detail<select name="detail"><option value="">All details</option>${details.map((detail) => `<option ${filters.detail === detail ? 'selected' : ''}>${detail}</option>`).join('')}</select></label>
  <div class="report-filter-actions">
   <button class="primary-button" type="submit">Run report</button>
   <button class="secondary-button" type="button" data-action="report-reset">
@@ -385,9 +438,9 @@ const uniqueMales = [...uniquePeople.values()]
     Download results
   </button>
 </div>
-  </form></section><section class="panel"><div class="panel-heading"><div><p class="eyebrow">Matching check-ins</p><h2>${rows.length} results</h2></div></div>
-  <div class="table-wrap"><table><thead><tr><th>Date & time</th><th>Person</th><th>Gender</th><th>Family</th><th>Detail</th><th>Class</th></tr></thead><tbody>${rows.map(({ entry, member }) => `<tr>
-  <td>${esc(entry.checkedInAt ? formatArrival(entry.checkedInAt) : entry.date)}</td><td><strong>${esc(member.name)}</strong><small>${esc(member.id)}</small></td><td>${esc(member.gender)}</td><td>${esc(member.family || '—')}</td><td>${esc(member.maritalStatus || '—')}</td>
+  </form></section><section class="panel"><div class="panel-heading"><div><p class="eyebrow">${filters.mode === 'absentees' ? 'Absent on selected Sabbath' : 'Matching check-ins'}</p><h2>${rows.length} results</h2></div></div>
+  <div class="table-wrap"><table><thead><tr><th>${filters.mode === 'absentees' ? 'Status / date' : 'Date & time'}</th><th>Person</th><th>Gender</th><th>Family</th><th>Detail</th><th>Class</th></tr></thead><tbody>${rows.map(({ entry, member }) => `<tr>
+  <td>${filters.mode === 'absentees' ? `Absent · ${esc(entry.date)}` : esc(entry.checkedInAt ? formatArrival(entry.checkedInAt) : entry.date)}</td><td><strong>${esc(member.name)}</strong><small>${esc(member.id)}</small></td><td>${esc(member.gender)}</td><td>${esc(member.family || '—')}</td><td>${esc(member.maritalStatus || '—')}</td>
   <td>${esc(member.className || '—')}</td></tr>`).join('') || `<tr>
   <td colspan="6">${emptyState('No check-ins match these filters.')}</td></tr>`}</tbody></table></div></section><section class="panel"><div class="panel-heading"><div><p class="eyebrow">Directory breakdown</p><h2>People by life stage</h2></div></div>
   <div class="breakdown"><div><span>Adults</span><strong>${Math.max(0, s.total - s.youth - s.children)}</strong>
@@ -464,7 +517,7 @@ function records() {
   ].filter(Boolean).sort((a, b) => a.localeCompare(b));
 
   const families = [...new Set([
-    ...FAMILY_NAMES,
+    ...state.families,
     ...uniqueOptions('family')
   ])].sort((a, b) => a.localeCompare(b));
 
@@ -633,6 +686,59 @@ function records() {
   `);
 }
 
+function settings() {
+  const query = state.query.trim().toLowerCase();
+  const members = state.members.filter((member) =>
+    !query || [
+      member.name,
+      member.id,
+      member.phone,
+      member.family,
+      member.gender,
+      member.maritalStatus
+    ].some((value) => String(value ?? '').toLowerCase().includes(query))
+  );
+
+  return shell(`
+    <section class="page-heading compact">
+      <div>
+        <p class="eyebrow">Administrator tools</p>
+        <h1>Settings</h1>
+        <p class="subheading">Manage people and church families.</p>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">Church families</p><h2>Add a family</h2></div>
+      </div>
+      <form class="family-form" data-action="family-create">
+        <label>Family name<input name="name" maxlength="50" required placeholder="Enter a family name" /></label>
+        <button class="primary-button" type="submit">Add family</button>
+      </form>
+      <div class="family-list">${state.families.map((family) => `<div class="family-row"><span class="family-name">${esc(family)}</span><strong>${state.members.filter((member) => member.family === family).length}</strong><small>people</small></div>`).join('')}</div>
+    </section>
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">Member directory</p><h2>Search and manage people</h2></div>
+        <button class="primary-button" data-action="show-form"><span>+</span> Add person</button>
+      </div>
+      <div class="table-toolbar">
+        <label class="search-box"><span>⌕</span><input data-search placeholder="Search name, ID, family, or phone" value="${esc(state.query)}" /></label>
+        <span class="results-count">${members.length} people</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Person</th><th>Family</th><th>Marital status</th><th>Phone</th><th>Actions</th></tr></thead>
+          <tbody>${members.map((member) => `<tr>
+            <td><strong>${esc(member.name)}</strong><small>${esc(member.id)}</small></td>
+            <td>${esc(member.family || '—')}</td><td>${esc(member.maritalStatus || '—')}</td><td>${esc(member.phone || '—')}</td>
+            <td><button class="secondary-button" data-edit-member="${esc(member.id)}">Edit</button> <button class="secondary-button delete-button" data-delete-member="${esc(member.id)}">Delete</button></td>
+          </tr>`).join('') || `<tr><td colspan="5">${emptyState('No people match your search.')}</td></tr>`}</tbody>
+        </table>
+      </div>
+    </section>
+  `);
+}
 
 function render() {
   const pages = {
@@ -641,7 +747,8 @@ function render() {
     members,
     attendance,
     reports,
-    records
+    records,
+    settings
   };
 
   document.querySelector('#app').innerHTML =
@@ -654,7 +761,10 @@ function showToast(message, error = false) { const toast = document.createElemen
 function bindEvents() {
   document.querySelectorAll('[data-view]').forEach((element) => element.addEventListener('click', () => { state.view = element.dataset.view; state.query = ''; render(); }));
   document.querySelectorAll('[data-search]').forEach((input) => input.addEventListener('input', (event) => { state.query = event.target.value; render(); document.querySelector('[data-search]')?.focus(); document.querySelector('[data-search]')?.setSelectionRange(state.query.length, state.query.length); }));
-  document.querySelectorAll('[data-checkin]').forEach((button) => button.addEventListener('click', () => markPresent(button.dataset.checkin)));
+  document.querySelectorAll('[data-checkin]').forEach((button) => button.addEventListener('click', () => {
+    if (isCheckedIn(button.dataset.checkin)) removeAttendance(button.dataset.checkin);
+    else markPresent(button.dataset.checkin);
+  }));
   document.querySelectorAll('[data-date]').forEach((input) => input.addEventListener('change', (event) => { state.today = event.target.value; render(); }));
   document.querySelectorAll('[data-date-chip]').forEach((button) => button.addEventListener('click', () => { state.today = button.dataset.dateChip; render(); }));
   document.querySelector('[data-action="show-form"]')?.addEventListener('click', showMemberForm);
@@ -668,15 +778,23 @@ function bindEvents() {
 
     const from = String(data.get('from') || '');
     const to = String(data.get('to') || '');
+    const mode = String(data.get('mode') || 'attendance');
+    const sabbathDate = String(data.get('sabbathDate') || '');
 
     if (from && to && from > to) {
       showToast('The start date cannot be after the end date.', true);
+      return;
+    }
+    if (mode === 'absentees' && !sabbathDate) {
+      showToast('Choose a Sabbath date to report absentees.', true);
       return;
     }
 
     state.reportFilters = {
       from,
       to,
+      sabbathDate,
+      mode,
       gender: String(data.get('gender') || ''),
       family: String(data.get('family') || ''),
       detail: String(data.get('detail') || ''),
@@ -694,12 +812,39 @@ function bindEvents() {
       gender: '',
       family: '',
       detail: '',
-      name: ''
+      name: '',
+      sabbathDate: state.today,
+      mode: 'attendance'
     };
 
     render();
   });
   document.querySelector('[data-action="report-export"]')?.addEventListener('click', () => exportReportCsv(reportRows()));
+  document.querySelector('[data-action="family-create"]')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const formData = new FormData(event.currentTarget);
+    const name = String(formData.get('name') || '').trim();
+    try {
+      const family = await apiRequest('/families', {
+        method: 'POST',
+        body: JSON.stringify({ name })
+      });
+      state.families = [...state.families, family.name].sort((a, b) => a.localeCompare(b));
+      render();
+      showToast(`${family.name} family added`);
+    } catch (error) {
+      showToast(error.message, true);
+    }
+  });
+  document.querySelectorAll('[data-edit-member]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const member = state.members.find((person) => person.id === button.dataset.editMember);
+      if (member) showMemberForm(member);
+    });
+  });
+  document.querySelectorAll('[data-delete-member]').forEach((button) => {
+    button.addEventListener('click', () => deleteMember(button.dataset.deleteMember));
+  });
   
   document.querySelector('[data-action="records-filter"]')
     ?.addEventListener('submit', (event) => {
@@ -747,18 +892,122 @@ function bindEvents() {
 async function markPresent(memberId) {
   if (isCheckedIn(memberId)) return;
   const entry = { memberId, date: state.today, status: 'Present', checkedInAt: new Date().toISOString() };
-  state.attendance.push(entry); saveLocal();
-  try { await createAttendance(entry); showToast('Attendance recorded'); } catch (error) { showToast(`Attendance could not be saved: ${error.message}`, true); }
+  try {
+    await createAttendance(entry);
+    state.attendance.push(entry);
+    saveLocal();
+    showToast('Attendance recorded');
+  } catch (error) {
+    showToast(`Attendance could not be saved: ${error.message}`, true);
+  }
   render();
 }
 
-function showMemberForm() {
-  const modal = document.createElement('div'); modal.className = 'modal-backdrop'; modal.innerHTML = `<form class="modal" id="member-form"><button type="button" class="modal-close" data-close>×</button><p class="eyebrow">New record</p><h2>Add a person</h2>
-  <div class="form-grid"><label>Full name<input name="name" required placeholder="e.g. Ruth Nankunda" /></label><label>Family <span class="required-field">(required)</span><select name="family" required><option value="">Choose a family</option><option>Shepherds</option><option>Apostles</option><option>Prophets</option><option>Kings</option><option>Disciples</option><option>Children</option><option>Visitor</option></select></label><label>Gender<select name="gender" required><option value="">Choose gender</option><option>Male</option><option>Female</option></select></label><label>Other details <select name="maritalStatus"><option value="">Choose a detail</option><option>Children</option><option>Ambassadors</option><option>Young adults</option><option>Married</option><option>Not Married</option></select></label><label>Married group <select name="marriedGroup"><option value="">Choose a group</option><option>Adventist Women</option><option>Adventist Men</option></select></label><label>Class <select name="className"><option value="">Choose a class</option><option>Bible class</option><option>Lesson class</option><option>Children's class</option></select></label><label>Phone number <input name="phone" type="tel" placeholder="07xx xxx xxx" /></label></div><div class="modal-actions"><button type="button" class="secondary-button" data-close>Cancel</button><button class="primary-button" type="submit">Save person</button></div></form>`; document.body.append(modal); modal.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', () => modal.remove())); modal.querySelector('input').focus(); modal.querySelector('form').addEventListener('submit', async (event) => { event.preventDefault(); const formData = new FormData(event.target); const record = { name: formData.get('name').trim(), category: formData.get('family') === 'Visitor' ? 'Visitor' : 'Member', gender: formData.get('gender'), maritalStatus: formData.get('maritalStatus'), family: formData.get('family'), marriedGroup: formData.get('marriedGroup'), className: formData.get('className'), phone: formData.get('phone').trim(), createdAt: state.today }; try { const member = await createMember(record); state.members.push(member); saveLocal(); modal.remove(); state.view = 'members'; render(); showToast(`${record.name} added to the directory`); } catch (error) { showToast(error.message, true); } }); }
+async function removeAttendance(memberId) {
+  try {
+    await apiRequest(`/attendance?memberId=${encodeURIComponent(memberId)}&date=${encodeURIComponent(state.today)}`, {
+      method: 'DELETE'
+    });
+    state.attendance = state.attendance.filter((entry) =>
+      entry.memberId !== memberId || entry.date !== state.today
+    );
+    saveLocal();
+    showToast('Check-in removed');
+  } catch (error) {
+    showToast(`Check-in could not be removed: ${error.message}`, true);
+  }
+  render();
+}
+
+async function deleteMember(memberId) {
+  const member = state.members.find((person) => person.id === memberId);
+  if (!member || !window.confirm(`Delete ${member.name}? This will also remove their attendance records.`)) return;
+
+  try {
+    await apiRequest(`/members?id=${encodeURIComponent(memberId)}`, { method: 'DELETE' });
+    state.members = state.members.filter((person) => person.id !== memberId);
+    state.attendance = state.attendance.filter((entry) => entry.memberId !== memberId);
+    saveLocal();
+    render();
+    showToast(`${member.name} deleted`);
+  } catch (error) {
+    showToast(`Person could not be deleted: ${error.message}`, true);
+  }
+}
+
+function showMemberForm(member = null) {
+  const editing = Boolean(member);
+  const selectedFamily = member?.family || '';
+  const familyOptions = state.families.map((family) =>
+    `<option value="${esc(family)}" ${family === selectedFamily ? 'selected' : ''}>${esc(family)}</option>`
+  ).join('');
+  const statuses = ['Children', 'Ambassadors', 'Young adults', 'Married', 'Not Married'];
+  if (member?.maritalStatus && !statuses.includes(member.maritalStatus)) statuses.unshift(member.maritalStatus);
+  const statusOptions = statuses.map((status) =>
+    `<option value="${esc(status)}" ${status === member?.maritalStatus ? 'selected' : ''}>${esc(status)}</option>`
+  ).join('');
+  const modal = document.createElement('div');
+  modal.className = 'modal-backdrop';
+  modal.innerHTML = `<form class="modal" id="member-form"><button type="button" class="modal-close" data-close>×</button><p class="eyebrow">${editing ? 'Edit record' : 'New record'}</p><h2>${editing ? 'Edit person details' : 'Add a person'}</h2>
+    <div class="form-grid">
+      <label>Full name<input name="name" required maxlength="150" value="${esc(member?.name || '')}" placeholder="e.g. Ruth Nankunda" /></label>
+      <label>Family <span class="required-field">(required)</span><select name="family" required><option value="">Choose a family</option>${familyOptions}</select></label>
+      <label>Gender<select name="gender" required><option value="">Choose gender</option><option ${member?.gender === 'Male' ? 'selected' : ''}>Male</option><option ${member?.gender === 'Female' ? 'selected' : ''}>Female</option></select></label>
+      <label>Marital status / life stage<select name="maritalStatus" required><option value="">Choose a status</option>${statusOptions}</select></label>
+      <label>Married group<select name="marriedGroup"><option value="">Choose a group</option><option ${member?.marriedGroup === 'Adventist Women' ? 'selected' : ''}>Adventist Women</option><option ${member?.marriedGroup === 'Adventist Men' ? 'selected' : ''}>Adventist Men</option></select></label>
+      <label>Class<select name="className"><option value="">Choose a class</option><option ${member?.className === 'Bible class' ? 'selected' : ''}>Bible class</option><option ${member?.className === 'Lesson class' ? 'selected' : ''}>Lesson class</option><option ${member?.className === "Children's class" ? 'selected' : ''}>Children's class</option></select></label>
+      <label>Phone number<input name="phone" type="tel" value="${esc(member?.phone || '')}" placeholder="07xx xxx xxx" /></label>
+    </div>
+    <div class="modal-actions"><button type="button" class="secondary-button" data-close>Cancel</button><button class="primary-button" type="submit">${editing ? 'Save changes' : 'Save person'}</button></div>
+  </form>`;
+  document.body.append(modal);
+  modal.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click', () => modal.remove()));
+  modal.querySelector('input[name="name"]').focus();
+  modal.querySelector('form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const formData = new FormData(event.currentTarget);
+    const record = {
+      ...(editing ? { id: member.id } : {}),
+      name: String(formData.get('name') || '').trim(),
+      gender: String(formData.get('gender') || ''),
+      maritalStatus: String(formData.get('maritalStatus') || ''),
+      family: String(formData.get('family') || ''),
+      marriedGroup: String(formData.get('marriedGroup') || ''),
+      className: String(formData.get('className') || ''),
+      phone: String(formData.get('phone') || '').trim(),
+      createdAt: member?.createdAt || state.today
+    };
+
+    try {
+      const savedMember = await apiRequest('/members', {
+        method: editing ? 'PUT' : 'POST',
+        body: JSON.stringify(editing ? record : { ...record, id: nextMemberId() })
+      });
+      if (editing) {
+        state.members = state.members.map((person) => person.id === member.id ? savedMember : person);
+      } else {
+        state.members.push(savedMember);
+      }
+      saveLocal();
+      modal.remove();
+      state.view = editing ? 'settings' : 'members';
+      render();
+      showToast(editing ? `${record.name} updated` : `${record.name} added to the directory`);
+    } catch (error) {
+      showToast(error.message, true);
+    }
+  });
+}
+
+function nextMemberId() {
+  let nextId = 1;
+  while (state.members.some((person) => person.id === `M-${String(nextId).padStart(3, '0')}`)) nextId += 1;
+  return `M-${String(nextId).padStart(3, '0')}`;
+}
 
 function exportCsv() { const rows = [['Member ID', 'Name', 'Category', 'Gender', 'Family', 'Marital status', 'Phone'], ...state.members.map((member) => [member.id, member.name, member.category, member.gender, member.family, member.maritalStatus, member.phone])]; const csv = rows.map((row) => row.map((cell) => `"${String(cell || '').replaceAll('"', '""')}"`).join(',')).join('\n'); const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); link.download = `bethel-directory-${state.today}.csv`; link.click(); URL.revokeObjectURL(link.href); showToast('CSV report downloaded'); }
 
-function exportReportCsv(rows) { const data = [['Date', 'Arrival time', 'Member ID', 'Name', 'Gender', 'Family', 'Detail', 'Class'], ...rows.map(({ entry, member }) => [entry.date, entry.checkedInAt || '', member.id, member.name, member.gender, member.family, member.maritalStatus, member.className])]; const csv = data.map((row) => row.map((cell) => `"${String(cell || '').replaceAll('"', '""')}"`).join(',')).join('\n'); const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); link.download = `bethel-attendance-report-${state.reportFilters.from || 'all'}-to-${state.reportFilters.to || 'all'}.csv`; link.click(); URL.revokeObjectURL(link.href); showToast(' downloaded'); }
+function exportReportCsv(rows) { const data = [['Date', 'Status', 'Arrival time', 'Member ID', 'Name', 'Gender', 'Family', 'Detail', 'Class'], ...rows.map(({ entry, member }) => [entry.date, entry.status || 'Present', entry.checkedInAt || '', member.id, member.name, member.gender, member.family, member.maritalStatus, member.className])]; const csv = data.map((row) => row.map((cell) => `"${String(cell || '').replaceAll('"', '""')}"`).join(',')).join('\n'); const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); link.download = `bethel-${state.reportFilters.mode === 'absentees' ? 'absentees' : 'attendance'}-report-${state.reportFilters.sabbathDate || 'all-dates'}.csv`; link.click(); URL.revokeObjectURL(link.href); showToast('Report downloaded'); }
 
 
 function exportRecordsCsv(rows) {
@@ -836,8 +1085,8 @@ async function bootstrap() {
   try {
     await apiRequest('/auth/session');
     startInactivityMonitor();
-  } catch {
-    return endSession('Your session expired. Please log in again.');
+  } catch (error) {
+    return endSession(error.message);
   }
   try {
     await hydrateFromDatabase();
